@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 )
 
 var wg sync.WaitGroup
@@ -18,6 +19,13 @@ func main() {
 
 	// start smpp server
 	smsc := NewSmsc(failedSubmits)
+	if ms := os.Getenv("DLR_DELAY_MS"); ms != "" {
+		n, err := strconv.Atoi(ms)
+		if err != nil || n < 0 {
+			log.Fatalf("invalid DLR_DELAY_MS [%s]", ms)
+		}
+		smsc.DLRDelay = time.Duration(n) * time.Millisecond
+	}
 	go smsc.Start(smscPort, &wg)
 
 	// start web server
