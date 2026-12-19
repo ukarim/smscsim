@@ -1,3 +1,3 @@
-module github.com/ukarim/smscsim
+module github.com/legaress/smscsim
 
 go 1.26
