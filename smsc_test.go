@@ -97,6 +97,84 @@ func TestNewSeqNumRange(t *testing.T) {
 	}
 }
 
+// TestListenServeEphemeralPort pins the reason Listen/Serve exist
+// alongside Start: a caller that asks for an OS-assigned port ("127.0.0.1:0")
+// needs to read back which one it actually got before accepting
+// connections on it, which Start (it calls net.Listen internally and
+// never returns the listener) has no way to support.
+func TestListenServeEphemeralPort(t *testing.T) {
+	smsc := NewSmsc(false)
+	ln, err := smsc.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	addr := ln.Addr().String()
+	if addr == "" {
+		t.Fatal("expected a non-empty bound address")
+	}
+
+	go smsc.Serve(ln)
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+}
+
+// TestFailedSubmitsRejectsEveryOtherSubmit pins that FailedSubmits now
+// decides based on an internal count of submit_sm PDUs seen, not the
+// PDU's own (client-assigned) sequence_number -- a real SMPP client
+// library can draw sequence numbers from the same counter for other
+// purposes (e.g. the buffer it allocates to receive each response), so
+// "every even sequence_number" doesn't reliably mean "every other
+// submit_sm" from the client's point of view. Sending with a fixed,
+// unrelated sequence_number here (7) still has to alternate
+// accept/reject purely based on submit order.
+func TestFailedSubmitsRejectsEveryOtherSubmit(t *testing.T) {
+	smsc := NewSmsc(true)
+
+	body := []byte{
+		0x00,                  // service_type
+		0x00, 0x00, '1', 0x00, // source_addr_ton, source_addr_npi, source_addr
+		0x00, 0x00, '2', 0x00, // dest_addr_ton, dest_addr_npi, destination_addr
+		0x00, 0x00, 0x00, // esm_class, protocol_id, priority_flag
+		0x00, // schedule_delivery_time
+		0x00, // validity_period
+		0x00, // registered_delivery
+	}
+
+	var statuses []uint32
+	for i := 0; i < 4; i++ {
+		server, client := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			handleSmppConnection(smsc, server)
+			close(done)
+		}()
+
+		client.Write(append(pduHeader(uint32(16+len(body)), SUBMIT_SM, 7), body...))
+		client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp := make([]byte, 16)
+		if _, err := io.ReadFull(client, resp); err != nil {
+			t.Fatalf("submit %d: no response: %v", i, err)
+		}
+		statuses = append(statuses, binary.BigEndian.Uint32(resp[8:]))
+		client.Close()
+		<-done
+	}
+
+	for i, status := range statuses {
+		wantRejected := (i+1)%2 == 0 // 2nd and 4th submit, 1-indexed
+		gotRejected := status == STS_SYS_ERROR
+		if gotRejected != wantRejected {
+			t.Errorf("submit %d: rejected=%v, want %v (status=0x%08x)", i+1, gotRejected, wantRejected, status)
+		}
+	}
+}
+
 func pduHeader(cmdLen, cmdId, seqNum uint32) []byte {
 	h := make([]byte, 16)
 	binary.BigEndian.PutUint32(h[0:], cmdLen)

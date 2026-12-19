@@ -11,6 +11,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -71,30 +72,61 @@ type Tlv struct {
 type Smsc struct {
 	Sessions      sync.Map
 	FailedSubmits bool
+
+	// DLRDelay is how long to wait before sending a requested delivery
+	// receipt. Zero means the default (2 seconds, same as before this
+	// field existed) -- a caller embedding Smsc in a fast-running test
+	// can set this lower so the DLR goroutine doesn't outlive the test
+	// and log a write error against an already-closed connection.
+	DLRDelay time.Duration
+
+	// submitCount is an internal, monotonically increasing counter of
+	// submit_sm PDUs this Smsc has seen, used by FailedSubmits instead of
+	// the incoming PDU's own sequence_number (see FailedSubmits' doc
+	// comment for why).
+	submitCount int32
 }
 
 func NewSmsc(failedSubmits bool) *Smsc {
-	return &Smsc{sync.Map{}, failedSubmits}
+	return &Smsc{Sessions: sync.Map{}, FailedSubmits: failedSubmits, DLRDelay: 2 * time.Second}
 }
 
+// Listen opens addr (e.g. ":2775", or "127.0.0.1:0" for an OS-assigned
+// ephemeral port) for Serve. Split out of Start so a caller that needs to
+// know which port actually got bound -- a test asking for an ephemeral
+// one, say -- can read it back from the returned net.Listener's Addr()
+// before calling Serve.
+func (smsc *Smsc) Listen(addr string) (net.Listener, error) {
+	return net.Listen("tcp", addr)
+}
+
+// Serve accepts connections on ln, one goroutine per connection, until
+// Accept fails (typically because the caller closed ln).
+func (smsc *Smsc) Serve(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go handleSmppConnection(smsc, conn)
+	}
+}
+
+// Start is the original entrypoint: binds port itself and serves until ln
+// is closed or the process exits. wg.Done() is called on return. Kept for
+// backward compatibility; Listen+Serve is preferred when the caller needs
+// to control or inspect the listener (see Listen's doc comment).
 func (smsc *Smsc) Start(port int, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	ln, err := net.Listen("tcp", fmt.Sprint(":", port))
+	ln, err := smsc.Listen(fmt.Sprint(":", port))
 	if err != nil {
 		log.Panic(err)
 	}
 	defer ln.Close()
 
 	log.Println("SMSC simulator listening on port", port)
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			log.Printf("error accepting new tcp connection %v", err)
-		} else {
-			go handleSmppConnection(smsc, conn)
-		}
-	}
+	smsc.Serve(ln)
 }
 
 func (smsc *Smsc) BoundSystemIds() []string {
@@ -302,15 +334,34 @@ func handleSmppConnection(smsc *Smsc, conn net.Conn) {
 				// prepare submit_sm_resp
 				msgId := strconv.Itoa(rand.Int())
 
-				if smsc.FailedSubmits && seqNum%2 == 0 {
+				// rejectThis is based on an internal count of submit_sm
+				// PDUs this Smsc has seen, not the incoming PDU's own
+				// sequence_number: a client's sequence_number isn't
+				// necessarily "one more per submit_sm" -- some SMPP
+				// client libraries draw from the same counter for other
+				// PDUs too (e.g. the buffer allocated to receive each
+				// response), so "every even sequence_number" can end up
+				// never true (or always true) for a given client/session,
+				// independently of how many times it actually called
+				// submit_sm. Counting submits ourselves is deterministic
+				// regardless of what the client does with its own
+				// sequence numbers.
+				submitN := atomic.AddInt32(&smsc.submitCount, 1)
+				rejectThis := smsc.FailedSubmits && submitN%2 == 0
+
+				if rejectThis {
 					// return error response
 					respBytes = headerPDU(SUBMIT_SM_RESP, STS_SYS_ERROR, seqNum)
 				} else {
 					respBytes = stringBodyPDU(SUBMIT_SM_RESP, STS_OK, seqNum, msgId)
 					// send DLR if necessary
 					if registeredDlr != 0 {
+						dlrDelay := smsc.DLRDelay
+						if dlrDelay <= 0 {
+							dlrDelay = 2 * time.Second
+						}
 						go func() {
-							time.Sleep(2000 * time.Millisecond)
+							time.Sleep(dlrDelay)
 							now := time.Now()
 							dlr := deliveryReceiptPDU(destAddr, srcAddr, msgId, now, now, smsc.FailedSubmits)
 							if _, err := conn.Write(dlr); err != nil {
